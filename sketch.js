@@ -11,10 +11,8 @@ const VIDEO_OFFSET_Y = -15; // pan vertically in sampling space (negative = move
 const VIDEO_BG_ALPHA = 0.2;          // 0..1 opacity for backdrop video
 const VIDEO_BG_TINT  = null;         // e.g. [255, 230, 200] or null for no tint
 
-// ---- Letters sampling (NEW: affects ONLY the letters disco ball)
-const LETTER_SCALE    = 0.0005; // try 1.1–1.6 to resize the letters-ball
-const LETTER_OFFSET_X = -10;    // in grid columns (small ints like -8..+8)
-const LETTER_OFFSET_Y = -10;    // in grid rows (small ints like -8..+8)
+// Letters size relative to backdrop (uniform; 1.0 = exact overlay)
+const LETTER_SCALE_UNIFORM = 1.0;    // try 0.85–0.95 to make the letters-ball a bit smaller
 
 // Your original controls
 let video;
@@ -24,6 +22,7 @@ let nameInput;
 
 let glowLayer;   // blurred bloom overlay (design size)
 let vidLayer;    // low-res sampling buffer
+let ui;          // offscreen full-design canvas
 
 // anti-flicker controls
 let ON_T = 120;
@@ -62,9 +61,6 @@ let PALETTE = [];
 let scaleS = 1;
 let cw = 0, ch = 0;
 
-// Offscreen full-design canvas
-let ui;
-
 // Optional safe-area (notch) insets (in design units)
 let safe = { top: 0, right: 0, bottom: 0, left: 0 };
 
@@ -81,47 +77,35 @@ function preload() {
 }
 
 function setup() {
-  // (kept as in your original)
-  let dpr = window.devicePixelRatio || 1;
-  createCanvas(windowWidth * dpr, windowHeight * dpr);
-  pixelDensity(dpr);
-
+  // ONE canvas, hi-DPI enabled (keeps crisp quality without duplicating the sketch)
+  const dpr = window.devicePixelRatio || 1;
   const c = createCanvas(10, 10);
+  pixelDensity(dpr);
   c.parent('app');
 
-  // Get the name input element
+  // Name input
   nameInput = document.getElementById('name-input');
-  
-  // Add event listener for input changes
   if (nameInput) {
     nameInput.addEventListener('input', function() {
       const newName = this.value.trim().toUpperCase();
-      if (newName.length > 0) {
-        letters = newName;
-        // Add visual feedback
-        this.style.borderColor = 'rgba(255, 255, 255, 0.8)';
-        setTimeout(() => {
-          this.style.borderColor = 'rgba(255, 255, 255, 0.3)';
-        }, 500);
-      } else {
-        letters = "GHULAM"; // Default fallback
-      }
+      letters = newName.length > 0 ? newName : "GHULAM";
+      this.style.borderColor = 'rgba(255, 255, 255, 0.8)';
+      setTimeout(() => { this.style.borderColor = 'rgba(255, 255, 255, 0.3)'; }, 500);
     });
-    
-    // Add focus/blur effects
-    nameInput.addEventListener('focus', function() {
-      this.style.transform = 'scale(1.05)';
-    });
-    
-    nameInput.addEventListener('blur', function() {
-      this.style.transform = 'scale(1)';
-    });
+    nameInput.addEventListener('focus', function() { this.style.transform = 'scale(1.05)'; });
+    nameInput.addEventListener('blur',  function() { this.style.transform = 'scale(1)'; });
   }
 
-  // Offscreen canvas at design resolution
+  // Offscreen canvases
   ui = createGraphics(DESIGN_W, DESIGN_H);
+  glowLayer = createGraphics(DESIGN_W, DESIGN_H);
+  // keep letters crisp on retina
+  ui.pixelDensity(dpr);
+  glowLayer.pixelDensity(dpr);
   ui.textAlign(CENTER, CENTER);
   ui.noStroke();
+  glowLayer.textAlign(CENTER, CENTER);
+  glowLayer.noStroke();
 
   // Video element
   video = createVideo('discoball.mp4');
@@ -134,16 +118,14 @@ function setup() {
   video.play();
   video.hide();
 
-  // Set up grid in DESIGN space
+  // Grid in DESIGN space
   cols = Math.floor(DESIGN_W / pixelSize);
   rows = Math.floor(DESIGN_H / pixelSize);
   N = cols * rows;
 
-  // Buffers in DESIGN space
+  // Sampling buffer: intentionally low-res (don’t set high DPR here)
   vidLayer  = createGraphics(cols, rows);
-  glowLayer = createGraphics(DESIGN_W, DESIGN_H);
-  glowLayer.textAlign(CENTER, CENTER);
-  glowLayer.noStroke();
+  vidLayer.pixelDensity(1);
 
   // State arrays
   onMask = new Array(N).fill(false);
@@ -155,59 +137,40 @@ function setup() {
   resizeToFit();
 }
 
-function windowResized() {
-  resizeToFit();
-}
+function windowResized() { resizeToFit(); }
 
 function resizeToFit() {
   const ww = windowWidth;
   const wh = windowHeight;
 
-  // Check if we're on mobile (small screen or mobile device)
-  const isMobile = ww <= 600 || wh <= 900 || 
+  const isMobile = ww <= 600 || wh <= 900 ||
                    /Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-  
-  // Detect Safari on iOS
-  const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
-  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  
+
   if (isMobile) {
-    // On mobile: fill entire viewport including safe areas
-    scaleS = 1; // We'll scale the design content to fit
-    
-    // Handle different environments (local vs GitHub Pages)
+    scaleS = 1;
     if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-      // Local development
-      cw = ww;
-      ch = wh;
+      cw = ww; ch = wh;
     } else {
-      // Production (GitHub Pages, etc.) - use more conservative sizing
       cw = Math.min(ww, window.innerWidth);
       ch = Math.min(wh, window.innerHeight);
     }
   } else {
-    // On desktop: maintain aspect ratio
     scaleS = Math.min(ww / DESIGN_W, wh / DESIGN_H);
     cw = Math.round(DESIGN_W * scaleS);
     ch = Math.round(DESIGN_H * scaleS);
   }
-  
   resizeCanvas(cw, ch);
   readSafeArea();
 }
 
 function readSafeArea() {
-  // Read CSS safe-area insets from #safeprobe (set in index.html/style.css)
   const probe = document.getElementById('safeprobe');
   if (!probe) { safe = { top:0,right:0,bottom:0,left:0 }; return; }
   const cs = getComputedStyle(probe);
-
   const pxTop    = parseFloat(cs.paddingTop)    || 0;
   const pxRight  = parseFloat(cs.paddingRight)  || 0;
   const pxBottom = parseFloat(cs.paddingBottom) || 0;
   const pxLeft   = parseFloat(cs.paddingLeft)   || 0;
-
-  // Convert window CSS px to design units via scale
   safe.top    = pxTop    / scaleS;
   safe.right  = pxRight  / scaleS;
   safe.bottom = pxBottom / scaleS;
@@ -215,22 +178,19 @@ function readSafeArea() {
 }
 
 function draw() {
-  // --- Draw everything in DESIGN space onto 'ui' ---
   ui.push();
 
   // 1) Background image (cover)
   drawImageCover(ui, bgImg, 0, 0, DESIGN_W, DESIGN_H);
 
-  // 2) Raw video backdrop (cover, behind letters)
-  // --- Backdrop video aligned using BACKDROP params (VIDEO_*), unchanged ---
+  // 2) Backdrop video rect (in grid space), from VIDEO_* (unchanged)
   const fitBG = fitRect(getVideoW(video), getVideoH(video), cols, rows);
-
   const vwBG = fitBG.w * VIDEO_SCALE;
   const vhBG = fitBG.h * VIDEO_SCALE;
   const vxBG = (cols - vwBG) / 2 + VIDEO_OFFSET_X;
   const vyBG = (rows - vhBG) / 2 + VIDEO_OFFSET_Y;
 
-  // Map from sampling (cols×rows) -> design (DESIGN_W×DESIGN_H)
+  // Map that rect into DESIGN px for drawing on 'ui'
   const scaleToDesignX = DESIGN_W / cols;
   const scaleToDesignY = DESIGN_H / rows;
   const dx = vxBG * scaleToDesignX;
@@ -238,8 +198,9 @@ function draw() {
   const dw = vwBG * scaleToDesignX;
   const dh = vhBG * scaleToDesignY;
 
+  // 2a) Draw backdrop (subtle, not additive)
   ui.push();
-  ui.blendMode(SCREEN); // keep backdrop subtle via alpha, not additive letters
+  ui.blendMode(SCREEN);
   if (VIDEO_BG_TINT && VIDEO_BG_TINT.length === 3) {
     ui.tint(VIDEO_BG_TINT[0], VIDEO_BG_TINT[1], VIDEO_BG_TINT[2], VIDEO_BG_ALPHA * 255);
   } else {
@@ -248,23 +209,21 @@ function draw() {
   ui.image(video, dx, dy, dw, dh);
   ui.pop();
 
-  // 3) Clear glow layer
+  // 3) Prepare glow layer
   glowLayer.clear();
 
-  // 4) Sample video into low-res buffer (LETTERS EXACTLY MATCH BACKDROP)
-vidLayer.push();
-vidLayer.clear();
+  // 4) Letters sampling — EXACT center as backdrop, uniform scale (no stretch)
+  vidLayer.push();
+  vidLayer.clear();
 
-// Use SAME rect as backdrop (computed earlier from VIDEO_* params)
-const vwL = vwBG/2;
-const vhL = vhBG/3.5;
-const vxL = Math.floor(vxBG/2);
-const vyL = Math.floor(vyBG)/4.5;
+  const vwL = vwBG * LETTER_SCALE_UNIFORM;
+  const vhL = vhBG * LETTER_SCALE_UNIFORM;
+  const vxL = vxBG + (vwBG - vwL) / 2;
+  const vyL = vyBG + (vhBG - vhL) / 2;
 
-// Draw into the sampling buffer used by the LETTERS
-vidLayer.image(video, vxL, vyL, vwL, vhL);
-vidLayer.loadPixels();
-vidLayer.pop();
+  vidLayer.image(video, vxL, vyL, vwL, vhL);
+  vidLayer.loadPixels();
+  vidLayer.pop();
 
   if (!vidLayer.pixels || vidLayer.pixels.length === 0) {
     ui.pop();
@@ -277,7 +236,7 @@ vidLayer.pop();
     phase = (phase + 1) % letters.length;
   }
 
-  // 5) Letters & glow based on brightness
+  // 5) Draw letters & bloom
   ui.textAlign(CENTER, CENTER);
   const colorMap = {
     'G': color('#F0F0F0'),
@@ -316,7 +275,7 @@ vidLayer.pop();
       let drawX = x * pixelSize;
       let drawY = y * pixelSize;
 
-      // touch push in DESIGN units
+      // touch push
       if (touchPos) {
         const dxp = drawX - touchPos.x;
         const dyp = drawY - touchPos.y;
@@ -334,7 +293,7 @@ vidLayer.pop();
       const char = letters[(idx + phase) % letters.length];
       const col = colorMap[char] || color('#F1F1F1');
 
-      // FILMIC BLOOM SOURCE (draw into glowLayer)
+      // bloom source (glowLayer)
       const w = smoothKnee(brightness, BLOOM_THRESH, BLOOM_KNEE); // 0..1
       if (w > 0.0) {
         const a = BLOOM_ALPHA * w;
@@ -345,7 +304,7 @@ vidLayer.pop();
         glowLayer.text(char, drawX + pixelSize / 2, drawY + pixelSize / 2);
       }
 
-      // MAIN LETTER (sharp) onto ui
+      // main letter (sharp)
       ui.fill(col);
       ui.textSize(pixelSize);
       ui.textStyle(BOLD);
@@ -353,12 +312,12 @@ vidLayer.pop();
     }
   }
 
-  // 6) Multi-pass blur for soft bloom
+  // 6) Glow blur
   for (let i = 0; i < BLUR_PASSES; i++) {
     glowLayer.filter(BLUR, BLUR_RADIUS);
   }
 
-  // 7) Composite bloom onto ui
+  // 7) Composite bloom
   ui.push();
   if (USE_ADD_BLEND) ui.blendMode(ADD);
   ui.image(glowLayer, 0, 0);
@@ -367,38 +326,20 @@ vidLayer.pop();
   ui.pop();
 
   // --- Blit design -> visible canvas (centered, letterboxed if needed)
-  // Check if we're on mobile
   const isMobile = width <= 600 || height <= 900;
-  
   if (isMobile) {
-    // On mobile: scale design to cover entire canvas (like CSS background-size: cover)
+    // cover scaling (fills screen, keeps aspect; no stretch)
     const scaleX = width / DESIGN_W;
     const scaleY = height / DESIGN_H;
-    const scale = Math.max(scaleX, scaleY); // Use cover scaling to fill entire screen
-    
+    const scale = Math.max(scaleX, scaleY);
     const scaledW = DESIGN_W * scale;
     const scaledH = DESIGN_H * scale;
     const offsetX = (width - scaledW) / 2;
     const offsetY = (height - scaledH) / 2;
-    
-    // Debug: log dimensions and environment info
-    if (frameCount % 60 === 0) { // Log once per second
-      console.log('Mobile dimensions:', { 
-        width, height, DESIGN_W, DESIGN_H, scaleX, scaleY, scale, offsetX, offsetY,
-        userAgent: navigator.userAgent,
-        viewport: { width: window.innerWidth, height: window.innerHeight },
-        devicePixelRatio: window.devicePixelRatio,
-        location: window.location.hostname
-      });
-    }
-    
-    // Fill background with black first
     background(0);
-    
-    // Simple cover scaling - this will crop edges but maintain aspect ratio
     image(ui, offsetX, offsetY, scaledW, scaledH);
   } else {
-    // On desktop: maintain aspect ratio
+    // desktop: maintain aspect
     image(ui, 0, 0, width, height);
   }
 
@@ -410,8 +351,6 @@ vidLayer.pop();
     text('Best viewed in portrait', width/2, height/2);
     pop();
   }
-
-  
 }
 
 // Map 0..255 brightness → palette index (0 = lightest, last = darkest)
@@ -472,26 +411,19 @@ function touchStarted()  { touchPos = toDesign(mouseX, mouseY); }
 function touchEnded()    { touchPos = null; }
 
 function toDesign(x, y) {
-  // Visible canvas -> design space
   const isMobile = width <= 600 || height <= 900;
-  
   if (isMobile) {
-    // On mobile: account for the scaling and offset
     const scaleX = width / DESIGN_W;
     const scaleY = height / DESIGN_H;
     const scale = Math.max(scaleX, scaleY);
-    
     const scaledW = DESIGN_W * scale;
     const scaledH = DESIGN_H * scale;
     const offsetX = (width - scaledW) / 2;
     const offsetY = (height - scaledH) / 2;
-    
     const designX = (x - offsetX) / scale;
     const designY = (y - offsetY) / scale;
-    
     return { x: constrain(designX, 0, DESIGN_W), y: constrain(designY, 0, DESIGN_H) };
   } else {
-    // On desktop: use original scaling
     return { x: constrain(x / scaleS, 0, DESIGN_W), y: constrain(y / scaleS, 0, DESIGN_H) };
   }
 }
